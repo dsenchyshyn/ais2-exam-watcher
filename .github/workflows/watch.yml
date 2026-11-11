@@ -1,0 +1,47 @@
+name: Watch AIS2 exam terms
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # starts a new run if none is active (see concurrency)
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  actions: write   # lets the job disable this workflow after success
+
+# One run at a time; a new run waits (never cancels the running one). A run keeps ONE
+# logged-in session and polls every 10-15 s for ~5h45m, then the queued run takes over.
+concurrency:
+  group: ais2-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+      - name: Watch (single session, poll every 10-15 s)
+        env:
+          AIS_USERNAME: ${{ secrets.AIS_USERNAME }}
+          AIS_PASSWORD: ${{ secrets.AIS_PASSWORD }}
+          AIS_ZL: ${{ secrets.AIS_ZL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
+          DRY_RUN: ${{ vars.DRY_RUN || '1' }}
+          ZVEREJNIT: ${{ vars.ZVEREJNIT || 'false' }}
+          MAX_RUNTIME_MIN: "345"
+        run: python3 watcher.py
+      - name: Turn off watching after success
+        if: always() && hashFiles('done.flag') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable watch.yml --repo "$GITHUB_REPOSITORY"
