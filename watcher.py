@@ -47,7 +47,6 @@ SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
 WANTED_DATES = ["2026-12-17", "2026-12-18"]  # in order of preference
 
 POLL_MIN, POLL_MAX = 10, 15
-HEARTBEAT_SEC = 300
 
 
 USERNAME = os.environ["AIS_USERNAME"]
@@ -276,7 +275,7 @@ def main():
                 log("Already registered on a December date - done.")
                 Path("done.flag").write_text("done")
                 return 0
-            last_beat = 0.0
+            polls = 0
             last_state = None
             while deadline is None or time.time() < deadline:
                 try:
@@ -293,10 +292,10 @@ def main():
                 state = tuple(
                     (t["datumEn"], t["terminNaplneny"]) for t in subject_terms(terms) if t["datumEn"] in WANTED_DATES
                 )
-                now = time.time()
-                if state != last_state or now - last_beat > HEARTBEAT_SEC:
-                    log("Watching 17/18 Dec: " + ", ".join(f"{d}={'FULL' if full else 'FREE'}" for d, full in state))
-                    last_state, last_beat = state, now
+                polls += 1
+                log(f"poll #{polls}: 17/18 Dec " + ", ".join(f"{d}={'FULL' if full else 'FREE'}" for d, full in state)
+                    + ("  (CHANGED)" if last_state is not None and state != last_state else ""))
+                last_state = state
 
                 if list(free_wanted(terms)):
                     result = swap(s, terms)
