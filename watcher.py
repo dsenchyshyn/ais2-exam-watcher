@@ -3,7 +3,7 @@
 AIS2 exam-term swapper.
 
 Keeps ONE logged-in session open and polls the exam list every 10-15 s.
-When "Histologia a embryologia 2" gets a free seat on 17.12.2026 or 18.12.2026:
+When "Histologia a embryologia 2" gets a free seat on 15–18 December 2026:
   1. sign out of the Histologia term held at that moment
   2. sign in to the free December term
   3. e-mail the result, then exit (= stop watching)
@@ -44,7 +44,7 @@ LOGIN_URL = f"{BASE}/ais/login.do"
 TOKEN_REQ_HEADER = {"1lWgbIBjRKNgrgH": "2llVM1Fl3M"}
 
 SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
-WANTED_DATES = ["2026-12-17", "2026-12-18"]  # in order of preference
+WANTED_DATES = ["2026-12-17", "2026-12-18", "2026-12-15", "2026-12-16"]  # in order of preference
 
 POLL_MIN, POLL_MAX = 10, 15
 
@@ -64,15 +64,23 @@ def log(msg):
 
 def send_email(subject, body):
     if not (GMAIL_USER and GMAIL_APP_PASSWORD and NOTIFY_TO):
-        log("E-mail NOT sent (GMAIL_USER / GMAIL_APP_PASSWORD / NOTIFY_TO missing). Body:\n" + body)
-        return
+        raise RuntimeError("E-mail not sent: GMAIL_USER, GMAIL_APP_PASSWORD and NOTIFY_TO are required")
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = subject
     msg["From"] = GMAIL_USER
     msg["To"] = ", ".join(NOTIFY_TO)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-        smtp.login(GMAIL_USER, GMAIL_APP_PASSWORD)
-        smtp.sendmail(GMAIL_USER, NOTIFY_TO, msg.as_string())
+    for attempt in range(1, 4):
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
+                smtp.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+                smtp.sendmail(GMAIL_USER, NOTIFY_TO, msg.as_string())
+        except OSError as error:
+            if attempt == 3:
+                raise
+            log(f"E-mail attempt {attempt} failed: {error}; retrying.")
+            time.sleep(5)
+        else:
+            break
     log(f"E-mail sent to {', '.join(NOTIFY_TO)}")
 
 
@@ -211,6 +219,7 @@ def swap(s, terms):
 
     ok, err = s.sign_in(first)
     if ok and registered(s.list_terms(), first["datumEn"]):
+        Path("done.flag").write_text("done")
         body = (
             "Rezervacia hotova / reservation done.\n\n"
             f"Histologia a embryologia 2: signed OUT of {describe(old)}, "
@@ -226,6 +235,7 @@ def swap(s, terms):
         if ok2
         else f"COULD NOT sign in to the old term again ({err2}) - CHECK AIS2 NOW"
     )
+    Path("done.flag").write_text("failed")
     send_email(
         "AIS2: swap FAILED for Histologia a embryologia 2",
         f"Signed out of {describe(old)}, sign-in to {describe(first)} failed ({err}); {state}.",
@@ -264,20 +274,18 @@ def run_test(s, code="L-S-VL-014"):
 
 
 def main():
-    deadline = time.time() + float(os.environ.get("MAX_RUNTIME_MIN", "0")) * 60 if os.environ.get("MAX_RUNTIME_MIN") else None
     with sync_playwright() as p:
         s = Session(p)
         try:
             s.login()
             if "--test" in sys.argv:
                 return run_test(s)
-            if any(registered(s.list_terms(), d) for d in WANTED_DATES):
-                log("Already registered on a December date - done.")
-                Path("done.flag").write_text("done")
-                return 0
+            runtime = os.environ.get("MAX_RUNTIME_MIN")
+            deadline = time.monotonic() + float(runtime) * 60 if runtime else None
             polls = 0
             last_state = None
-            while deadline is None or time.time() < deadline:
+            while deadline is None or time.monotonic() < deadline:
+                poll_started = time.monotonic()
                 try:
                     terms = s.list_terms()
                 except Exception as e:  # network blip / session lost -> re-login
@@ -289,26 +297,32 @@ def main():
                         log(f"Re-login failed: {e2}")
                     continue
 
+                if polls == 0 and any(registered(terms, d) for d in WANTED_DATES):
+                    log("Already registered on a target date - done.")
+                    Path("done.flag").write_text("done")
+                    return 0
                 state = tuple(
                     (t["datumEn"], t["terminNaplneny"]) for t in subject_terms(terms) if t["datumEn"] in WANTED_DATES
                 )
                 polls += 1
-                log(f"poll #{polls}: 17/18 Dec " + ", ".join(f"{d}={'FULL' if full else 'FREE'}" for d, full in state)
-                    + ("  (CHANGED)" if last_state is not None and state != last_state else ""))
+                summary = ", ".join(f"{d}={'FULL' if full else 'FREE'}" for d, full in state)
+                changed = "  (CHANGED)" if last_state is not None and state != last_state else ""
+                log(f"poll #{polls}: {summary or 'no target dates listed'}{changed}")
                 last_state = state
 
                 if list(free_wanted(terms)):
                     result = swap(s, terms)
-                    if result in ("done", "failed", "no-old", "dry"):
-                        if result == "dry":
-                            time.sleep(POLL_MAX)
-                            continue
-                        log(f"Finished: {result}. Stopping watcher.")
+                    if result == "no-old":
                         Path("done.flag").write_text(result)
+                    if result in ("done", "failed", "no-old"):
+                        log(f"Finished: {result}. Stopping watcher.")
                         return 0
 
-                time.sleep(random.uniform(POLL_MIN, POLL_MAX))
-            log("Max runtime reached; the next scheduled run continues watching.")
+                next_poll = poll_started + random.uniform(POLL_MIN, POLL_MAX)
+                if deadline is not None:
+                    next_poll = min(next_poll, deadline)
+                time.sleep(max(0, next_poll - time.monotonic()))
+            log("Max runtime reached; ending this session.")
             return 0
         finally:
             s.close()

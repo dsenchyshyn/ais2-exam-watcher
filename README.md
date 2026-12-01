@@ -1,14 +1,26 @@
 # ais2-exam-watcher
 
-Watches AIS2 exam terms for **Histológia a embryológia 2**. When 17.12.2026 or
-18.12.2026 gets a free seat it signs out of 10.02.2027, signs in to the free
-December date, e-mails the result and stops.
+Watches AIS2 exam terms for **Histológia a embryológia 2** on December 15–18,
+2026. If multiple dates are available, the order of preference is 17, 18, 15,
+then 16. The watcher moves the existing registration to the selected date,
+verifies the new registration, e-mails the result and stops.
 
-One login, one kept-open session, a poll every 10-15 s (no GitHub Actions - that
-would log in again on every check). Runs on your Mac.
+## GitHub Actions
 
-    cp .env.example .env   # fill in AIS_USERNAME / AIS_PASSWORD / GMAIL_APP_PASSWORD
-    ./run.sh               # DRY_RUN=1 by default: only logs, changes nothing
-    # when happy: set DRY_RUN=0 in .env
+Each run keeps an AIS2 session open for up to 5 hours 45 minutes and starts a
+check every 10–15 seconds when AIS2 responds on time. At the end of that period
+the workflow requests the next run. The 15-minute cron schedule provides a
+fallback, and concurrency allows one active run at a time.
+
+Set the repository Actions variable `DRY_RUN=0` to enable registration changes
+and e-mail notifications. After confirming a new registration, the watcher
+tries to send the e-mail up to three times. The workflow disables itself and
+already queued runs skip watching.
+
+## Local run
+
+Run `cp .env.example .env`, fill in your AIS2 and Gmail settings, then run
+`./run.sh`. Set `DRY_RUN=0` in `.env` to enable registration changes. The
+default dry run only logs availability.
 
 Stop it any time with Ctrl+C. The Mac must stay awake (run.sh uses `caffeinate`).
