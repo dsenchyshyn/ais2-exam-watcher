@@ -7,10 +7,12 @@ verifies the new registration, e-mails the result and stops.
 
 ## GitHub Actions
 
-Each run keeps an AIS2 session open for up to 5 hours 45 minutes and starts a
-check every 5 minutes when AIS2 responds on time. At the end of that period
-the workflow requests the next run. The 15-minute cron schedule provides a
-fallback, and concurrency allows one active run at a time.
+Each run polls AIS2 every 5 minutes for up to 4 hours 45 minutes. If AIS2 returns
+HTTP 401 while issuing a token or after the token has been refreshed, the
+watcher waits one hour before logging in again. A run that reaches its time
+limit during the pause waits out the full hour before handing off to the next
+run. The 15-minute cron schedule provides a fallback, and concurrency allows
+one active run at a time.
 
 Set the repository Actions variable `DRY_RUN=0` to enable registration changes
 and e-mail notifications. After confirming a new registration, the watcher

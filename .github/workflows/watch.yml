@@ -49,7 +49,7 @@ jobs:
           NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
           DRY_RUN: ${{ vars.DRY_RUN || '1' }}
           ZVEREJNIT: ${{ vars.ZVEREJNIT || 'false' }}
-          MAX_RUNTIME_MIN: "345"
+          MAX_RUNTIME_MIN: "285"   # reserve an hour for an AIS2 authentication cooldown
         run: python3 watcher.py
       - name: Turn off watching after success
         if: always() && hashFiles('done.flag') != ''

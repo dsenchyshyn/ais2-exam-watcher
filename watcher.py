@@ -46,6 +46,7 @@ SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
 WANTED_DATES = ["2026-12-17", "2026-12-18", "2026-12-15", "2026-12-16"]  # in order of preference
 
 POLL_INTERVAL_SECONDS = 5 * 60
+AUTH_RETRY_DELAY_SECONDS = 60 * 60
 
 
 USERNAME = os.environ["AIS_USERNAME"]
@@ -83,35 +84,65 @@ def send_email(subject, body):
     log(f"E-mail sent to {', '.join(NOTIFY_TO)}")
 
 
+class UnauthorizedError(RuntimeError):
+    pass
+
+
+class WatchWindowEnded(Exception):
+    pass
+
+
 class Session:
     """One browser + one logged-in AIS session, kept alive for the whole run."""
 
-    def __init__(self, playwright):
+    def __init__(self, playwright, deadline):
         self.browser = playwright.chromium.launch()
         self.context = self.browser.new_context()
         self.api = self.context.request  # shares cookies with the browser context
         self.token = None
+        self.deadline = deadline
 
     def login(self):
+        while True:
+            try:
+                self._login()
+                return
+            except UnauthorizedError as error:
+                self._wait_after_unauthorized(error)
+
+    def _wait_after_unauthorized(self, error):
+        self.token = None
+        log(f"{error}; waiting 1 hour before the next AIS2 login attempt.")
+        time.sleep(AUTH_RETRY_DELAY_SECONDS)
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise WatchWindowEnded
+
+    def _login(self):
         log("Logging in to AIS2 ...")
         page = self.context.new_page()
-        page.goto(LOGIN_URL)
-        page.wait_for_load_state("networkidle")
-        if "idp.uniba.sk" in page.url:
-            page.get_by_placeholder("Username").fill(USERNAME)
-            page.get_by_placeholder("Password").fill(PASSWORD)
-            page.get_by_role("button", name="Login").click()
+        try:
+            response = page.goto(LOGIN_URL)
+            if response is not None and response.status == 401:
+                raise UnauthorizedError("AIS2 login page returned HTTP 401")
             page.wait_for_load_state("networkidle")
-        btn = page.get_by_role("button", name="Prihlásiť")
-        if btn.count():
-            btn.first.click()
-            page.wait_for_load_state("networkidle")
-        page.close()
+            if "idp.uniba.sk" in page.url:
+                page.get_by_placeholder("Username").fill(USERNAME)
+                page.get_by_placeholder("Password").fill(PASSWORD)
+                page.get_by_role("button", name="Login").click()
+                page.wait_for_load_state("networkidle")
+            btn = page.get_by_role("button", name="Prihlásiť")
+            if btn.count():
+                btn.first.click()
+                page.wait_for_load_state("networkidle")
+        finally:
+            page.close()
         self.refresh_token()
         log("Logged in, session open.")
 
     def refresh_token(self):
         r = self.api.post(TOKEN_URL, headers=TOKEN_REQ_HEADER)
+        if r.status == 401:
+            raise UnauthorizedError("AIS2 access token request returned HTTP 401")
         tok = r.headers.get("aisauth")
         if not tok:
             raise RuntimeError(f"No access token (status {r.status})")
@@ -121,13 +152,21 @@ class Session:
         return {"AISAuth": self.token}
 
     def _call(self, method, url, **kw):
-        r = getattr(self.api, method)(url, headers=self._hdr(), **kw)
-        if r.status == 401:  # token expired -> new token, else full re-login
+        request = getattr(self.api, method)
+        r = request(url, headers=self._hdr(), **kw)
+        if r.status == 401:
             try:
                 self.refresh_token()
+            except UnauthorizedError as error:
+                self._wait_after_unauthorized(error)
+                self.login()
             except Exception:
                 self.login()
-            r = getattr(self.api, method)(url, headers=self._hdr(), **kw)
+            r = request(url, headers=self._hdr(), **kw)
+        while r.status == 401:
+            self._wait_after_unauthorized("AIS2 request still returned HTTP 401 after token renewal")
+            self.login()
+            r = request(url, headers=self._hdr(), **kw)
         new = r.headers.get("aisauth")
         if new:
             self.token = new
@@ -273,25 +312,29 @@ def run_test(s, code="L-S-VL-014"):
 
 
 def main():
+    runtime = os.environ.get("MAX_RUNTIME_MIN")
+    deadline = time.monotonic() + float(runtime) * 60 if runtime else None
     with sync_playwright() as p:
-        s = Session(p)
+        s = Session(p, deadline)
         try:
             s.login()
             if "--test" in sys.argv:
                 return run_test(s)
-            runtime = os.environ.get("MAX_RUNTIME_MIN")
-            deadline = time.monotonic() + float(runtime) * 60 if runtime else None
             polls = 0
             last_state = None
             while deadline is None or time.monotonic() < deadline:
                 poll_started = time.monotonic()
                 try:
                     terms = s.list_terms()
+                except WatchWindowEnded:
+                    raise
                 except Exception as e:  # network blip / session lost -> re-login
                     log(f"Poll error: {e}; re-logging in")
                     time.sleep(5)
                     try:
                         s.login()
+                    except WatchWindowEnded:
+                        raise
                     except Exception as e2:
                         log(f"Re-login failed: {e2}")
                     continue
@@ -318,10 +361,16 @@ def main():
                         return 0
 
                 next_poll = poll_started + POLL_INTERVAL_SECONDS
+                now = time.monotonic()
+                if next_poll <= now:
+                    next_poll = now + POLL_INTERVAL_SECONDS
                 if deadline is not None:
                     next_poll = min(next_poll, deadline)
                 time.sleep(max(0, next_poll - time.monotonic()))
             log("Max runtime reached; ending this session.")
+            return 0
+        except WatchWindowEnded:
+            log("AIS2 cooldown completed after the watch window; ending this session.")
             return 0
         finally:
             s.close()
