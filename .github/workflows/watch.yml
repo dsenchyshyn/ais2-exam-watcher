@@ -1,9 +1,8 @@
 name: Watch AIS2 exam terms
 
 on:
-  # PAUSED: schedule disabled by owner. To re-enable, uncomment the two lines below.
-  # schedule:
-  #   - cron: "*/15 * * * *"   # starts a new run if none is active (see concurrency)
+  schedule:
+    - cron: "*/15 * * * *"   # starts a new run if none is active (see concurrency)
   workflow_dispatch: {}
 
 permissions:
