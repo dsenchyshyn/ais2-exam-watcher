@@ -37,7 +37,7 @@ jobs:
         run: |
           pip install -r requirements.txt
           playwright install --with-deps chromium
-      - name: Watch (single session, poll every 10-15 s)
+      - name: Watch (single session, poll every 5 minutes)
         id: watch
         if: steps.workflow.outputs.state == 'active'
         env:

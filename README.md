@@ -8,7 +8,7 @@ verifies the new registration, e-mails the result and stops.
 ## GitHub Actions
 
 Each run keeps an AIS2 session open for up to 5 hours 45 minutes and starts a
-check every 10–15 seconds when AIS2 responds on time. At the end of that period
+check every 5 minutes when AIS2 responds on time. At the end of that period
 the workflow requests the next run. The 15-minute cron schedule provides a
 fallback, and concurrency allows one active run at a time.
 

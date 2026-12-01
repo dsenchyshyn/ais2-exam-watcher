@@ -2,7 +2,7 @@
 """
 AIS2 exam-term swapper.
 
-Keeps ONE logged-in session open and polls the exam list every 10-15 s.
+Keeps ONE logged-in session open and polls the exam list every 5 minutes.
 When "Histologia a embryologia 2" gets a free seat on 15–18 December 2026:
   1. sign out of the Histologia term held at that moment
   2. sign in to the free December term
@@ -12,7 +12,6 @@ If signing in fails after the sign-out, it signs in to the old term again
 Only subject L-S-VL-019 is ever touched. `--test` checks sign-in/out safely.
 """
 import os
-import random
 import smtplib
 import sys
 import time
@@ -46,7 +45,7 @@ TOKEN_REQ_HEADER = {"1lWgbIBjRKNgrgH": "2llVM1Fl3M"}
 SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
 WANTED_DATES = ["2026-12-17", "2026-12-18", "2026-12-15", "2026-12-16"]  # in order of preference
 
-POLL_MIN, POLL_MAX = 10, 15
+POLL_INTERVAL_SECONDS = 5 * 60
 
 
 USERNAME = os.environ["AIS_USERNAME"]
@@ -318,7 +317,7 @@ def main():
                         log(f"Finished: {result}. Stopping watcher.")
                         return 0
 
-                next_poll = poll_started + random.uniform(POLL_MIN, POLL_MAX)
+                next_poll = poll_started + POLL_INTERVAL_SECONDS
                 if deadline is not None:
                     next_poll = min(next_poll, deadline)
                 time.sleep(max(0, next_poll - time.monotonic()))
