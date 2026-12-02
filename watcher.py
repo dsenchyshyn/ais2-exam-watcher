@@ -47,9 +47,11 @@ SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
 WANTED_DATES = ("2026-12-21", "2026-12-22")  # in order of preference
 WANTED_TIME = "08:00"
 
+FIRST_MINUTE_INTERVAL_SECONDS = 1
 POLL_INTERVAL_SECONDS = 2.5
 BRATISLAVA = ZoneInfo("Europe/Bratislava")
 WATCH_START = datetime(2026, 12, 4, 21, tzinfo=BRATISLAVA)
+FIRST_MINUTE_END = WATCH_START + timedelta(minutes=1)
 WATCH_END = WATCH_START + timedelta(minutes=15)
 AUTH_RETRY_DELAY_SECONDS = 60 * 60
 
@@ -338,6 +340,7 @@ def watch(session, deadline):
 
     polls = 0
     last_attempt = None
+    first_minute_deadline = deadline - (WATCH_END - FIRST_MINUTE_END).total_seconds()
     while time.monotonic() < deadline:
         poll_started = time.monotonic()
         try:
@@ -366,7 +369,8 @@ def watch(session, deadline):
                 if result == "retry":
                     last_attempt = target["id"]
 
-        next_poll = min(poll_started + POLL_INTERVAL_SECONDS, deadline)
+        interval = FIRST_MINUTE_INTERVAL_SECONDS if poll_started < first_minute_deadline else POLL_INTERVAL_SECONDS
+        next_poll = min(poll_started + interval, deadline)
         time.sleep(max(0, next_poll - time.monotonic()))
     return None
 
