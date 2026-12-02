@@ -1,14 +1,17 @@
 # ais2-exam-watcher
 
-Watches AIS2 exam terms for **Histológia a embryológia 2** on December 15–18,
-2026. If multiple dates are available, the order of preference is 17, 18, 15,
-then 16. The watcher moves the existing registration to the selected date,
+Watches AIS2 exam terms for **Histológia a embryológia 2** at 08:00 on December
+21 and 22, 2026. It prefers December 21 if both terms are available.
+The watcher moves the existing registration to the selected term,
 verifies the new registration, e-mails the result and stops.
 
 ## GitHub Actions
 
-Each run polls AIS2 every 5 minutes for up to 4 hours 45 minutes. If AIS2 returns
-HTTP 401 while issuing a token or after the token has been refreshed, the
+The watcher polls every 2.5 seconds on December 4, 2026 from 21:00 to 21:15
+Bratislava time and every 5 minutes outside that window. Each run normally
+lasts up to 4 hours 35 minutes. A run due to end within five minutes before or
+during the fast polling window keeps its session until the end of the window.
+If AIS2 returns HTTP 401 while issuing a token or after a token refresh, the
 watcher waits one hour before logging in again. A run that reaches its time
 limit during the pause waits out the full hour before handing off to the next
 run. The 15-minute cron schedule provides a fallback, and concurrency allows

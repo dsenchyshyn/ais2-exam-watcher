@@ -37,7 +37,7 @@ jobs:
         run: |
           pip install -r requirements.txt
           playwright install --with-deps chromium
-      - name: Watch (single session, poll every 5 minutes)
+      - name: Watch AIS2 in a single session
         id: watch
         if: steps.workflow.outputs.state == 'active'
         env:
@@ -49,7 +49,7 @@ jobs:
           NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
           DRY_RUN: ${{ vars.DRY_RUN || '1' }}
           ZVEREJNIT: ${{ vars.ZVEREJNIT || 'false' }}
-          MAX_RUNTIME_MIN: "285"   # reserve an hour for an AIS2 authentication cooldown
+          MAX_RUNTIME_MIN: "275"   # reserve time for the fast window and an authentication cooldown
         run: python3 watcher.py
       - name: Turn off watching after success
         if: always() && hashFiles('done.flag') != ''

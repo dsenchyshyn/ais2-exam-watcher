@@ -2,8 +2,8 @@
 """
 AIS2 exam-term swapper.
 
-Keeps ONE logged-in session open and polls the exam list every 5 minutes.
-When "Histologia a embryologia 2" gets a free seat on 15–18 December 2026:
+Keeps ONE logged-in session open and polls the exam list.
+When "Histologia a embryologia 2" gets a free seat at 08:00 on December 21 or 22, 2026:
   1. sign out of the Histologia term held at that moment
   2. sign in to the free December term
   3. e-mail the result, then exit (= stop watching)
@@ -15,9 +15,10 @@ import os
 import smtplib
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import sync_playwright
 
@@ -43,9 +44,14 @@ LOGIN_URL = f"{BASE}/ais/login.do"
 TOKEN_REQ_HEADER = {"1lWgbIBjRKNgrgH": "2llVM1Fl3M"}
 
 SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
-WANTED_DATES = ["2026-12-17", "2026-12-18", "2026-12-15", "2026-12-16"]  # in order of preference
+WANTED_DATES = ("2026-12-21", "2026-12-22")  # in order of preference
+WANTED_TIME = "08:00"
 
 POLL_INTERVAL_SECONDS = 5 * 60
+FAST_POLL_INTERVAL_SECONDS = 2.5
+BRATISLAVA = ZoneInfo("Europe/Bratislava")
+FAST_POLL_START = datetime(2026, 12, 4, 21, tzinfo=BRATISLAVA)
+FAST_POLL_END = FAST_POLL_START + timedelta(minutes=15)
 AUTH_RETRY_DELAY_SECONDS = 60 * 60
 
 
@@ -221,15 +227,19 @@ def describe(t):
     return f'{t["datumSk"]} {t["cas"]}'
 
 
-def registered(terms, date_en):
-    return any(t["datumEn"] == date_en and t["datumPrihlasenia"] for t in subject_terms(terms))
+def wanted_terms(terms):
+    targets = [
+        term
+        for term in subject_terms(terms)
+        if term["datumEn"] in WANTED_DATES
+        and ":".join((term["cas"] or "").strip().split(":")[:2]).zfill(5) == WANTED_TIME
+    ]
+    return sorted(targets, key=lambda term: WANTED_DATES.index(term["datumEn"]))
 
 
 def free_wanted(terms):
-    by_date = {t["datumEn"]: t for t in subject_terms(terms)}
-    for d in WANTED_DATES:
-        t = by_date.get(d)
-        if t and not t["terminNaplneny"] and t["mozeSaPrihlasit"] and not t["datumPrihlasenia"]:
+    for t in wanted_terms(terms):
+        if not t["terminNaplneny"] and t["mozeSaPrihlasit"] and not t["datumPrihlasenia"]:
             yield t
 
 
@@ -256,7 +266,7 @@ def swap(s, terms):
     log(f"Signed out of {describe(old)}")
 
     ok, err = s.sign_in(first)
-    if ok and registered(s.list_terms(), first["datumEn"]):
+    if ok and any(t["id"] == first["id"] and t["datumPrihlasenia"] for t in subject_terms(s.list_terms())):
         Path("done.flag").write_text("done")
         body = (
             "Rezervacia hotova / reservation done.\n\n"
@@ -311,9 +321,32 @@ def run_test(s, code="L-S-VL-014"):
     return 0 if sorted(after) == sorted(describe(x) for x in mine) else 2
 
 
+def poll_delay(poll_started, now, elapsed):
+    if FAST_POLL_START <= now < FAST_POLL_END:
+        if poll_started < FAST_POLL_START:
+            return 0
+        delay = max(0, FAST_POLL_INTERVAL_SECONDS - elapsed)
+        if now + timedelta(seconds=delay) < FAST_POLL_END:
+            return delay
+
+    delay = POLL_INTERVAL_SECONDS - elapsed
+    if delay <= 0:
+        delay = POLL_INTERVAL_SECONDS
+    if now < FAST_POLL_START:
+        delay = min(delay, (FAST_POLL_START - now).total_seconds())
+    return delay
+
+
 def main():
     runtime = os.environ.get("MAX_RUNTIME_MIN")
-    deadline = time.monotonic() + float(runtime) * 60 if runtime else None
+    deadline = None
+    if runtime:
+        now = datetime.now(BRATISLAVA)
+        end = now + timedelta(minutes=float(runtime))
+        # Keep the existing session through the fast window if a handoff falls near it.
+        if FAST_POLL_START - timedelta(minutes=5) <= end < FAST_POLL_END:
+            end = FAST_POLL_END
+        deadline = time.monotonic() + (end - now).total_seconds()
     with sync_playwright() as p:
         s = Session(p, deadline)
         try:
@@ -323,6 +356,7 @@ def main():
             polls = 0
             last_state = None
             while deadline is None or time.monotonic() < deadline:
+                poll_started_at = datetime.now(BRATISLAVA)
                 poll_started = time.monotonic()
                 try:
                     terms = s.list_terms()
@@ -339,15 +373,19 @@ def main():
                         log(f"Re-login failed: {e2}")
                     continue
 
-                if polls == 0 and any(registered(terms, d) for d in WANTED_DATES):
-                    log("Already registered on a target date - done.")
+                targets = list(wanted_terms(terms))
+                if polls == 0 and any(t["datumPrihlasenia"] for t in targets):
+                    log("Already registered for a target term - done.")
                     Path("done.flag").write_text("done")
                     return 0
                 state = tuple(
-                    (t["datumEn"], t["terminNaplneny"]) for t in subject_terms(terms) if t["datumEn"] in WANTED_DATES
+                    (describe(t), t["terminNaplneny"], t["mozeSaPrihlasit"]) for t in targets
                 )
                 polls += 1
-                summary = ", ".join(f"{d}={'FULL' if full else 'FREE'}" for d, full in state)
+                summary = ", ".join(
+                    f"{term}={'FULL' if full else 'FREE' if can_register else 'CLOSED'}"
+                    for term, full, can_register in state
+                )
                 changed = "  (CHANGED)" if last_state is not None and state != last_state else ""
                 log(f"poll #{polls}: {summary or 'no target dates listed'}{changed}")
                 last_state = state
@@ -360,13 +398,11 @@ def main():
                         log(f"Finished: {result}. Stopping watcher.")
                         return 0
 
-                next_poll = poll_started + POLL_INTERVAL_SECONDS
                 now = time.monotonic()
-                if next_poll <= now:
-                    next_poll = now + POLL_INTERVAL_SECONDS
+                delay = poll_delay(poll_started_at, datetime.now(BRATISLAVA), now - poll_started)
                 if deadline is not None:
-                    next_poll = min(next_poll, deadline)
-                time.sleep(max(0, next_poll - time.monotonic()))
+                    delay = min(delay, deadline - now)
+                time.sleep(max(0, delay))
             log("Max runtime reached; ending this session.")
             return 0
         except WatchWindowEnded:
