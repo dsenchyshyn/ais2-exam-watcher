@@ -11,6 +11,7 @@ The watcher polls every 2.5 seconds on December 4, 2026 from 21:00 to 21:15
 Bratislava time and every 5 minutes outside that window. Each run normally
 lasts up to 4 hours 35 minutes. A run due to end within five minutes before or
 during the fast polling window keeps its session until the end of the window.
+The watcher waits for registration to open at 21:00 before attempting a move.
 If AIS2 returns HTTP 401 while issuing a token or after a token refresh, the
 watcher waits one hour before logging in again. A run that reaches its time
 limit during the pause waits out the full hour before handing off to the next

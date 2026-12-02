@@ -378,8 +378,10 @@ def main():
                     log("Already registered for a target term - done.")
                     Path("done.flag").write_text("done")
                     return 0
+                registration_open = poll_started_at >= FAST_POLL_START
                 state = tuple(
-                    (describe(t), t["terminNaplneny"], t["mozeSaPrihlasit"]) for t in targets
+                    (describe(t), t["terminNaplneny"], registration_open and t["mozeSaPrihlasit"])
+                    for t in targets
                 )
                 polls += 1
                 summary = ", ".join(
@@ -390,7 +392,8 @@ def main():
                 log(f"poll #{polls}: {summary or 'no target dates listed'}{changed}")
                 last_state = state
 
-                if list(free_wanted(terms)):
+                # AIS2 can report seats as available before registration opens.
+                if registration_open and list(free_wanted(terms)):
                     result = swap(s, terms)
                     if result == "no-old":
                         Path("done.flag").write_text(result)
