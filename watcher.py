@@ -52,7 +52,7 @@ POLL_INTERVAL_SECONDS = 2.5
 BRATISLAVA = ZoneInfo("Europe/Bratislava")
 WATCH_START = datetime(2026, 12, 4, 21, tzinfo=BRATISLAVA)
 FIRST_MINUTE_END = WATCH_START + timedelta(minutes=1)
-WATCH_END = WATCH_START + timedelta(minutes=15)
+WATCH_END = WATCH_START + timedelta(minutes=5)
 AUTH_RETRY_DELAY_SECONDS = 60 * 60
 
 

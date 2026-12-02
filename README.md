@@ -10,11 +10,11 @@ verifies the new registration, e-mails the result and stops.
 On December 4, 2026, GitHub Actions starts at 20:15 Bratislava time, with
 fallback triggers at 20:30 and 20:45. The watcher logs in before the first
 poll and waits with its session open. It polls every second from 21:00 to
-21:01, then every 2.5 seconds until 21:15 Bratislava time. It stops early if
+21:01, then every 2.5 seconds until 21:05 Bratislava time. It stops early if
 it confirms a reservation.
 
 Set the repository Actions variable `DRY_RUN=0` to enable registration changes
-and e-mail notifications. If the watcher reaches 21:15 without a confirmed
+and e-mail notifications. If the watcher reaches 21:05 without a confirmed
 reservation, it sends a failure e-mail. The workflow disables itself after
 the result and queued fallback runs skip watching.
 
