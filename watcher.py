@@ -52,6 +52,7 @@ FAST_POLL_INTERVAL_SECONDS = 2.5
 BRATISLAVA = ZoneInfo("Europe/Bratislava")
 FAST_POLL_START = datetime(2026, 12, 4, 21, tzinfo=BRATISLAVA)
 FAST_POLL_END = FAST_POLL_START + timedelta(minutes=15)
+REGISTRATION_CLOSE = datetime(2026, 12, 18, 8, tzinfo=BRATISLAVA)
 AUTH_RETRY_DELAY_SECONDS = 60 * 60
 
 
@@ -244,6 +245,8 @@ def free_wanted(terms):
 
 
 def swap(s, terms):
+    if not FAST_POLL_START <= datetime.now(BRATISLAVA) < REGISTRATION_CLOSE:
+        return "closed"
     sub = subject_terms(terms)
     old = next((t for t in sub if t["datumPrihlasenia"]), None)  # the term held right now
     candidates = list(free_wanted(terms))
@@ -378,7 +381,7 @@ def main():
                     log("Already registered for a target term - done.")
                     Path("done.flag").write_text("done")
                     return 0
-                registration_open = poll_started_at >= FAST_POLL_START
+                registration_open = FAST_POLL_START <= poll_started_at < REGISTRATION_CLOSE
                 state = tuple(
                     (describe(t), t["terminNaplneny"], registration_open and t["mozeSaPrihlasit"])
                     for t in targets
