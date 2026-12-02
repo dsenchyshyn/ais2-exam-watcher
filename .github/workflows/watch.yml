@@ -2,14 +2,14 @@ name: Watch AIS2 exam terms
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # starts or recovers the watcher if a handoff fails
+    - cron: "15,30,45 19 4 12 *"   # 20:15 Bratislava, with two fallback starts
   workflow_dispatch: {}
 
 permissions:
   contents: read
-  actions: write   # lets the job start the next run or disable this workflow
+  actions: write   # lets the job disable this workflow after the one-time watch
 
-# One run at a time. Triggers can replace the pending run while the active run continues.
+# Fallback triggers only run if no earlier job completed the watch.
 concurrency:
   group: ais2-watch
   cancel-in-progress: false
@@ -17,13 +17,16 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 80
     steps:
-      - name: Check that the watcher is enabled
+      - name: Check the watch date and workflow state
         id: workflow
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$(TZ=Europe/Bratislava date +%F)" != "2026-12-04" ]]; then
+            exit 0
+          fi
           state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/watch.yml" --jq .state)
           echo "state=$state" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
@@ -38,7 +41,6 @@ jobs:
           pip install -r requirements.txt
           playwright install --with-deps chromium
       - name: Watch AIS2 in a single session
-        id: watch
         if: steps.workflow.outputs.state == 'active'
         env:
           AIS_USERNAME: ${{ secrets.AIS_USERNAME }}
@@ -49,17 +51,9 @@ jobs:
           NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
           DRY_RUN: ${{ vars.DRY_RUN || '1' }}
           ZVEREJNIT: ${{ vars.ZVEREJNIT || 'false' }}
-          MAX_RUNTIME_MIN: "275"   # reserve time for the fast window and an authentication cooldown
         run: python3 watcher.py
-      - name: Turn off watching after success
+      - name: Turn off watching after the result
         if: always() && hashFiles('done.flag') != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable watch.yml --repo "$GITHUB_REPOSITORY"
-      - name: Start the next watch run
-        if: >-
-          success() && steps.watch.outcome == 'success' && hashFiles('done.flag') == ''
-          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run watch.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"

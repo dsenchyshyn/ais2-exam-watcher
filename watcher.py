@@ -7,8 +7,8 @@ When "Histologia a embryologia 2" gets a free seat at 08:00 on December 21 or 22
   1. sign out of the Histologia term held at that moment
   2. sign in to the free December term
   3. e-mail the result, then exit (= stop watching)
-If signing in fails after the sign-out, it signs in to the old term again
-(no tries on other dates) and e-mails what happened.
+If signing in fails after the sign-out, it restores the old registration
+before resuming the watch.
 Only subject L-S-VL-019 is ever touched. `--test` checks sign-in/out safely.
 """
 import os
@@ -20,7 +20,7 @@ from email.mime.text import MIMEText
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 def load_env():
     f = Path(__file__).parent / ".env"
@@ -47,12 +47,10 @@ SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
 WANTED_DATES = ("2026-12-21", "2026-12-22")  # in order of preference
 WANTED_TIME = "08:00"
 
-POLL_INTERVAL_SECONDS = 5 * 60
-FAST_POLL_INTERVAL_SECONDS = 2.5
+POLL_INTERVAL_SECONDS = 2.5
 BRATISLAVA = ZoneInfo("Europe/Bratislava")
-FAST_POLL_START = datetime(2026, 12, 4, 21, tzinfo=BRATISLAVA)
-FAST_POLL_END = FAST_POLL_START + timedelta(minutes=15)
-REGISTRATION_CLOSE = datetime(2026, 12, 18, 8, tzinfo=BRATISLAVA)
+WATCH_START = datetime(2026, 12, 4, 21, tzinfo=BRATISLAVA)
+WATCH_END = WATCH_START + timedelta(minutes=15)
 AUTH_RETRY_DELAY_SECONDS = 60 * 60
 
 
@@ -120,8 +118,9 @@ class Session:
     def _wait_after_unauthorized(self, error):
         self.token = None
         log(f"{error}; waiting 1 hour before the next AIS2 login attempt.")
-        time.sleep(AUTH_RETRY_DELAY_SECONDS)
-        if self.deadline is not None and time.monotonic() >= self.deadline:
+        remaining = self.deadline - time.monotonic() if self.deadline is not None else float("inf")
+        time.sleep(max(0, min(AUTH_RETRY_DELAY_SECONDS, remaining)))
+        if remaining <= AUTH_RETRY_DELAY_SECONDS:
             raise WatchWindowEnded
 
     def _login(self):
@@ -244,54 +243,51 @@ def free_wanted(terms):
             yield t
 
 
-def swap(s, terms):
-    if not FAST_POLL_START <= datetime.now(BRATISLAVA) < REGISTRATION_CLOSE:
+def reserve(s, target, old):
+    if not WATCH_START <= datetime.now(BRATISLAVA) < WATCH_END:
         return "closed"
-    sub = subject_terms(terms)
-    old = next((t for t in sub if t["datumPrihlasenia"]), None)  # the term held right now
-    candidates = list(free_wanted(terms))
-    if not old:
-        log("Not registered on any Histologia term - nothing to give up, stopping.")
-        return "no-old"
-    if not candidates:
-        return "no-candidate"
-
-    first = candidates[0]
-    log(f"FREE SEAT: {describe(first)}  -> swapping {describe(old)} -> {describe(first)}")
+    log(f"FREE SEAT: {describe(target)}")
     if DRY_RUN:
-        log("DRY_RUN=1: not changing anything.")
         return "dry"
 
-    ok, err = s.sign_out(old)
-    if not ok:
-        log(f"Sign-out of old term failed ({err}); nothing changed.")
-        return "out-failed"
-    log(f"Signed out of {describe(old)}")
+    if old is not None:
+        try:
+            ok, error = s.sign_out(old)
+        except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
+            log(f"Could not confirm sign-out of {describe(old)}: {exc}")
+            return "uncertain"
+        if not ok:
+            log(f"Sign-out of {describe(old)} failed: {error}")
+            return "retry"
 
-    ok, err = s.sign_in(first)
-    if ok and any(t["id"] == first["id"] and t["datumPrihlasenia"] for t in subject_terms(s.list_terms())):
-        Path("done.flag").write_text("done")
-        body = (
-            "Rezervacia hotova / reservation done.\n\n"
-            f"Histologia a embryologia 2: signed OUT of {describe(old)}, "
-            f"signed IN to {describe(first)}.\n\nAIS2: {BASE}/ais/apps/student-predmety/sk/skusky?zl={ZL}"
-        )
-        send_email("AIS2: reserved Histologia a embryologia 2 on " + first["datumSk"], body)
-        return "done"
+    try:
+        ok, error = s.sign_in(target)
+    except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
+        # A failed response may still have changed the registration.
+        ok, error = True, str(exc)
+    if ok:
+        try:
+            registered = any(
+                t["id"] == target["id"] and t["datumPrihlasenia"]
+                for t in subject_terms(s.list_terms())
+            )
+        except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
+            log(f"Could not verify sign-in to {describe(target)}: {exc}")
+            return "uncertain"
+        if registered:
+            return "reserved"
 
-    log(f"Sign-in to {describe(first)} failed ({err}); signing in to the old term again.")
-    ok2, err2 = s.sign_in(old)
-    state = (
-        f"signed in to the old term {describe(old)} again"
-        if ok2
-        else f"COULD NOT sign in to the old term again ({err2}) - CHECK AIS2 NOW"
-    )
-    Path("done.flag").write_text("failed")
-    send_email(
-        "AIS2: swap FAILED for Histologia a embryologia 2",
-        f"Signed out of {describe(old)}, sign-in to {describe(first)} failed ({err}); {state}.",
-    )
-    return "failed"
+    log(f"Sign-in to {describe(target)} failed: {error or 'registration was not confirmed'}")
+    if old is not None:
+        try:
+            ok, error = s.sign_in(old)
+        except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
+            ok, error = False, str(exc)
+        if not ok:
+            log(f"Could not restore {describe(old)}: {error}")
+            return "uncertain"
+        log(f"Restored {describe(old)}")
+    return "retry"
 
 
 def run_test(s, code="L-S-VL-014"):
@@ -324,98 +320,113 @@ def run_test(s, code="L-S-VL-014"):
     return 0 if sorted(after) == sorted(describe(x) for x in mine) else 2
 
 
-def poll_delay(poll_started, now, elapsed):
-    if FAST_POLL_START <= now < FAST_POLL_END:
-        if poll_started < FAST_POLL_START:
-            return 0
-        delay = max(0, FAST_POLL_INTERVAL_SECONDS - elapsed)
-        if now + timedelta(seconds=delay) < FAST_POLL_END:
-            return delay
+def watch(session, deadline):
+    while time.monotonic() < deadline:
+        try:
+            session.login()
+            break
+        except (PlaywrightError, RuntimeError) as error:
+            log(f"Login failed: {error}")
+            time.sleep(max(0, min(5, deadline - time.monotonic())))
+    else:
+        return None
 
-    delay = POLL_INTERVAL_SECONDS - elapsed
-    if delay <= 0:
-        delay = POLL_INTERVAL_SECONDS
-    if now < FAST_POLL_START:
-        delay = min(delay, (FAST_POLL_START - now).total_seconds())
-    return delay
+    wait = (WATCH_START - datetime.now(BRATISLAVA)).total_seconds()
+    if wait > 0:
+        log(f"Session open. Waiting for the first poll at {WATCH_START:%H:%M %Z}.")
+        time.sleep(wait)
+
+    polls = 0
+    last_attempt = None
+    while time.monotonic() < deadline:
+        poll_started = time.monotonic()
+        try:
+            terms = session.list_terms()
+        except (PlaywrightError, RuntimeError) as error:
+            log(f"Poll failed: {error}")
+        else:
+            targets = wanted_terms(terms)
+            registered = next((t for t in targets if t["datumPrihlasenia"]), None)
+            if registered is not None:
+                return "reserved", describe(registered)
+
+            candidates = list(free_wanted(terms))
+            summary = ", ".join(
+                f"{describe(t)}={'FULL' if t['terminNaplneny'] else 'FREE' if t['mozeSaPrihlasit'] else 'CLOSED'}"
+                for t in targets
+            )
+            polls += 1
+            log(f"Poll #{polls}: {summary or 'no target terms listed'}")
+            if candidates:
+                target = next((t for t in candidates if t["id"] != last_attempt), candidates[0])
+                old = next((t for t in subject_terms(terms) if t["datumPrihlasenia"]), None)
+                result = reserve(session, target, old)
+                if result in ("reserved", "uncertain"):
+                    return result, describe(target)
+                if result == "retry":
+                    last_attempt = target["id"]
+
+        next_poll = min(poll_started + POLL_INTERVAL_SECONDS, deadline)
+        time.sleep(max(0, next_poll - time.monotonic()))
+    return None
 
 
 def main():
-    runtime = os.environ.get("MAX_RUNTIME_MIN")
-    deadline = None
-    if runtime:
-        now = datetime.now(BRATISLAVA)
-        end = now + timedelta(minutes=float(runtime))
-        # Keep the existing session through the fast window if a handoff falls near it.
-        if FAST_POLL_START - timedelta(minutes=5) <= end < FAST_POLL_END:
-            end = FAST_POLL_END
-        deadline = time.monotonic() + (end - now).total_seconds()
-    with sync_playwright() as p:
-        s = Session(p, deadline)
+    test_mode = "--test" in sys.argv
+    now = datetime.now(BRATISLAVA)
+    if not test_mode and now.date() != WATCH_START.date():
+        log(f"Watch is scheduled for {WATCH_START:%Y-%m-%d %H:%M %Z}.")
+        return 0
+
+    result = None
+    detail = ""
+    if test_mode or now < WATCH_END:
+        deadline = None if test_mode else time.monotonic() + (WATCH_END - now).total_seconds()
         try:
-            s.login()
-            if "--test" in sys.argv:
-                return run_test(s)
-            polls = 0
-            last_state = None
-            while deadline is None or time.monotonic() < deadline:
-                poll_started_at = datetime.now(BRATISLAVA)
-                poll_started = time.monotonic()
+            with sync_playwright() as p:
+                session = Session(p, deadline)
                 try:
-                    terms = s.list_terms()
-                except WatchWindowEnded:
-                    raise
-                except Exception as e:  # network blip / session lost -> re-login
-                    log(f"Poll error: {e}; re-logging in")
-                    time.sleep(5)
-                    try:
-                        s.login()
-                    except WatchWindowEnded:
-                        raise
-                    except Exception as e2:
-                        log(f"Re-login failed: {e2}")
-                    continue
-
-                targets = list(wanted_terms(terms))
-                if polls == 0 and any(t["datumPrihlasenia"] for t in targets):
-                    log("Already registered for a target term - done.")
-                    Path("done.flag").write_text("done")
-                    return 0
-                registration_open = FAST_POLL_START <= poll_started_at < REGISTRATION_CLOSE
-                state = tuple(
-                    (describe(t), t["terminNaplneny"], registration_open and t["mozeSaPrihlasit"])
-                    for t in targets
-                )
-                polls += 1
-                summary = ", ".join(
-                    f"{term}={'FULL' if full else 'FREE' if can_register else 'CLOSED'}"
-                    for term, full, can_register in state
-                )
-                changed = "  (CHANGED)" if last_state is not None and state != last_state else ""
-                log(f"poll #{polls}: {summary or 'no target dates listed'}{changed}")
-                last_state = state
-
-                # AIS2 can report seats as available before registration opens.
-                if registration_open and list(free_wanted(terms)):
-                    result = swap(s, terms)
-                    if result == "no-old":
-                        Path("done.flag").write_text(result)
-                    if result in ("done", "failed", "no-old"):
-                        log(f"Finished: {result}. Stopping watcher.")
-                        return 0
-
-                now = time.monotonic()
-                delay = poll_delay(poll_started_at, datetime.now(BRATISLAVA), now - poll_started)
-                if deadline is not None:
-                    delay = min(delay, deadline - now)
-                time.sleep(max(0, delay))
-            log("Max runtime reached; ending this session.")
-            return 0
+                    if test_mode:
+                        session.login()
+                        return run_test(session)
+                    outcome = watch(session, deadline)
+                    if outcome:
+                        result, detail = outcome
+                finally:
+                    session.close()
         except WatchWindowEnded:
-            log("AIS2 cooldown completed after the watch window; ending this session.")
-            return 0
-        finally:
-            s.close()
+            log("AIS2 authorization cooldown reached the end of the watch.")
+        except (PlaywrightError, RuntimeError) as error:
+            if test_mode:
+                raise
+            log(f"Watcher error: {error}")
+            if result is None:
+                detail = f" Watcher error: {error}"
+
+    if result is None:
+        remaining = (WATCH_END - datetime.now(BRATISLAVA)).total_seconds()
+        if remaining > 0:
+            time.sleep(remaining)
+    Path("done.flag").write_text(result or "expired")
+    if result == "reserved":
+        log(f"Confirmed registration for {detail}.")
+        if not DRY_RUN:
+            send_email("AIS2: exam term reserved", f"Confirmed Histológia a embryológia 2 registration for {detail}.")
+    elif result == "uncertain":
+        log(f"Could not confirm the registration after attempting {detail}.")
+        send_email(
+            "AIS2: registration needs verification",
+            f"Could not confirm the registration after attempting {detail}. Check your current registration in AIS2.",
+        )
+    else:
+        log("No target registration was confirmed.")
+        if not DRY_RUN:
+            send_email(
+                "AIS2: no exam term reserved",
+                "The December 4 watch ended without a confirmed reservation for December 21 or 22 at 08:00."
+                + detail,
+            )
+    return 0
 
 
 if __name__ == "__main__":
