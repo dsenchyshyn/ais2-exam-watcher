@@ -2,20 +2,22 @@
 """
 AIS2 exam-term swapper.
 
-Keeps ONE logged-in session open and polls the exam list.
-When "Histologia a embryologia 2" gets a free seat at 08:00 on December 21 or 22, 2026:
+Keeps ONE logged-in session open and checks the exam list every 5 minutes.
+Goal: be registered for "Histologia a embryologia 2" on December 15-18, 21 or 22, 2026
+(any time). Being registered on any of those days is success: e-mail, then stop.
+Otherwise, when one of them has a free seat (the earliest one wins):
   1. sign out of the Histologia term held at that moment
-  2. sign in to the free December term
-  3. e-mail the result, then exit (= stop watching)
+  2. sign in to the free target term and verify it
+  3. e-mail the result
 If signing in fails after the sign-out, it restores the old registration
-before resuming the watch.
+and keeps watching.
 Only subject L-S-VL-019 is ever touched. `--test` checks sign-in/out safely.
 """
 import os
 import smtplib
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from email.mime.text import MIMEText
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -44,14 +46,16 @@ LOGIN_URL = f"{BASE}/ais/login.do"
 TOKEN_REQ_HEADER = {"1lWgbIBjRKNgrgH": "2llVM1Fl3M"}
 
 SUBJECT_CODE = "L-S-VL-019"            # Histologia a embryologia 2
-WANTED_DATES = ("2026-12-21", "2026-12-22")  # in order of preference
-WANTED_TIME = "08:00"
+WANTED_DATES = ("2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18",
+                "2026-12-21", "2026-12-22")
 
-POLL_INTERVAL_SECONDS = 5
+POLL_INTERVAL_SECONDS = 5 * 60
 BRATISLAVA = ZoneInfo("Europe/Bratislava")
-WATCH_START = datetime(2026, 12, 4, 21, tzinfo=BRATISLAVA)
-WATCH_END = WATCH_START + timedelta(minutes=15)
-AUTH_RETRY_DELAY_SECONDS = 60 * 60
+# AIS2 closes registration for the last target days (21 and 22) at this moment.
+WATCH_END = datetime(2026, 12, 18, 8, tzinfo=BRATISLAVA)
+RETRY_FAILED_TERM_SECONDS = 30 * 60
+MAX_QUICK_AUTH_FAILURES = 3
+AUTH_COOLDOWN_SECONDS = 60 * 60
 
 
 USERNAME = os.environ["AIS_USERNAME"]
@@ -86,44 +90,29 @@ def send_email(subject, body):
             time.sleep(5)
         else:
             break
-    log(f"E-mail sent to {', '.join(NOTIFY_TO)}")
+    log(f"E-mail sent to {len(NOTIFY_TO)} recipient(s)")  # Actions logs are public
 
 
 class UnauthorizedError(RuntimeError):
     pass
 
 
-class WatchWindowEnded(Exception):
-    pass
-
-
 class Session:
     """One browser + one logged-in AIS session, kept alive for the whole run."""
 
-    def __init__(self, playwright, deadline):
+    def __init__(self, playwright):
         self.browser = playwright.chromium.launch()
-        self.context = self.browser.new_context()
-        self.api = self.context.request  # shares cookies with the browser context
+        self.context = None
+        self.api = None
         self.token = None
-        self.deadline = deadline
 
     def login(self):
-        while True:
-            try:
-                self._login()
-                return
-            except UnauthorizedError as error:
-                self._wait_after_unauthorized(error)
-
-    def _wait_after_unauthorized(self, error):
+        """Log in from a clean browser context, dropping any stale cookies."""
         self.token = None
-        log(f"{error}; waiting 1 hour before the next AIS2 login attempt.")
-        remaining = self.deadline - time.monotonic() if self.deadline is not None else float("inf")
-        time.sleep(max(0, min(AUTH_RETRY_DELAY_SECONDS, remaining)))
-        if remaining <= AUTH_RETRY_DELAY_SECONDS:
-            raise WatchWindowEnded
-
-    def _login(self):
+        if self.context is not None:
+            self.context.close()
+        self.context = self.browser.new_context()
+        self.api = self.context.request  # shares cookies with the browser context
         log("Logging in to AIS2 ...")
         page = self.context.new_page()
         try:
@@ -158,21 +147,20 @@ class Session:
         return {"AISAuth": self.token}
 
     def _call(self, method, url, **kw):
+        if self.token is None:
+            self.login()
         request = getattr(self.api, method)
         r = request(url, headers=self._hdr(), **kw)
         if r.status == 401:
             try:
                 self.refresh_token()
-            except UnauthorizedError as error:
-                self._wait_after_unauthorized(error)
+            except RuntimeError:
                 self.login()
-            except Exception:
-                self.login()
+            request = getattr(self.api, method)
             r = request(url, headers=self._hdr(), **kw)
-        while r.status == 401:
-            self._wait_after_unauthorized("AIS2 request still returned HTTP 401 after token renewal")
-            self.login()
-            r = request(url, headers=self._hdr(), **kw)
+            if r.status == 401:
+                self.token = None
+                raise UnauthorizedError("AIS2 returned HTTP 401 after renewing the session")
         new = r.headers.get("aisauth")
         if new:
             self.token = new
@@ -227,67 +215,70 @@ def describe(t):
     return f'{t["datumSk"]} {t["cas"]}'
 
 
+def starts_at(t):
+    return t["datumEn"], (t["cas"] or "").zfill(5)
+
+
 def wanted_terms(terms):
-    targets = [
-        term
-        for term in subject_terms(terms)
-        if term["datumEn"] in WANTED_DATES
-        and ":".join((term["cas"] or "").strip().split(":")[:2]).zfill(5) == WANTED_TIME
+    """Target-day terms, earliest first."""
+    return sorted((t for t in subject_terms(terms) if t["datumEn"] in WANTED_DATES), key=starts_at)
+
+
+def registration_open(t, now):
+    closes = t.get("datumPrihlasDoSk")  # e.g. "18.12.2026, 08.00"
+    if not closes:
+        return True
+    return now < datetime.strptime(closes, "%d.%m.%Y, %H.%M").replace(tzinfo=BRATISLAVA)
+
+
+def free_wanted(terms, now):
+    return [
+        t for t in wanted_terms(terms)
+        if not t["terminNaplneny"] and t["mozeSaPrihlasit"] and not t["datumPrihlasenia"]
+        and registration_open(t, now)
     ]
-    return sorted(targets, key=lambda term: WANTED_DATES.index(term["datumEn"]))
 
 
-def free_wanted(terms):
-    for t in wanted_terms(terms):
-        if not t["terminNaplneny"] and t["mozeSaPrihlasit"] and not t["datumPrihlasenia"]:
-            yield t
+def is_registered(s, term):
+    return any(t["id"] == term["id"] and t["datumPrihlasenia"] for t in subject_terms(s.list_terms()))
 
 
 def reserve(s, target, old):
-    if not WATCH_START <= datetime.now(BRATISLAVA) < WATCH_END:
-        return "closed"
+    """Move the registration to target. Returns (status, human-readable detail)."""
     log(f"FREE SEAT: {describe(target)}")
     if DRY_RUN:
-        return "dry"
+        return "dry", "dry run, nothing changed"
+    errors = (PlaywrightError, RuntimeError)
 
     if old is not None:
         try:
             ok, error = s.sign_out(old)
-        except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
-            log(f"Could not confirm sign-out of {describe(old)}: {exc}")
-            return "uncertain"
+        except errors as exc:
+            return "uncertain", f"Could not confirm sign-out of {describe(old)}: {exc}"
         if not ok:
-            log(f"Sign-out of {describe(old)} failed: {error}")
-            return "retry"
+            return "failed", f"Sign-out of {describe(old)} was rejected ({error}). Nothing changed."
 
     try:
         ok, error = s.sign_in(target)
-    except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
-        # A failed response may still have changed the registration.
-        ok, error = True, str(exc)
-    if ok:
-        try:
-            registered = any(
-                t["id"] == target["id"] and t["datumPrihlasenia"]
-                for t in subject_terms(s.list_terms())
-            )
-        except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
-            log(f"Could not verify sign-in to {describe(target)}: {exc}")
-            return "uncertain"
-        if registered:
-            return "reserved"
+    except errors as exc:
+        ok, error = False, str(exc)
+    # A lost response may still have changed the registration, so always check.
+    try:
+        if is_registered(s, target):
+            return "reserved", describe(target)
+    except errors as exc:
+        return "uncertain", f"Could not verify sign-in to {describe(target)}: {exc}"
 
-    log(f"Sign-in to {describe(target)} failed: {error or 'registration was not confirmed'}")
-    if old is not None:
-        try:
-            ok, error = s.sign_in(old)
-        except (PlaywrightError, RuntimeError, WatchWindowEnded) as exc:
-            ok, error = False, str(exc)
-        if not ok:
-            log(f"Could not restore {describe(old)}: {error}")
-            return "uncertain"
-        log(f"Restored {describe(old)}")
-    return "retry"
+    failure = f"Sign-in to {describe(target)} failed ({error or 'registration was not confirmed'})."
+    if old is None:
+        return "failed", failure
+    try:
+        ok, error = s.sign_in(old)
+        if is_registered(s, old):
+            return "failed", f"{failure} The old term {describe(old)} was restored."
+    except errors as exc:
+        error = str(exc)
+    return "uncertain", f"{failure} COULD NOT RESTORE the old term {describe(old)} ({error})."
 
 
 def run_test(s, code="L-S-VL-014"):
@@ -320,112 +311,98 @@ def run_test(s, code="L-S-VL-014"):
     return 0 if sorted(after) == sorted(describe(x) for x in mine) else 2
 
 
-def watch(session, deadline):
-    while time.monotonic() < deadline:
-        try:
-            session.login()
-            break
-        except (PlaywrightError, RuntimeError) as error:
-            log(f"Login failed: {error}")
-            time.sleep(max(0, min(5, deadline - time.monotonic())))
-    else:
+def notify(subject, body):
+    """E-mail that must not interrupt the watch if sending fails."""
+    try:
+        send_email(subject, body)
+    except (OSError, RuntimeError) as error:
+        log(f"Could not send e-mail: {error}")
+
+
+def check(session, blocked):
+    """One poll. Returns ("done", detail) once registered on a target day, else None."""
+    terms = session.list_terms()
+    held = next((t for t in subject_terms(terms) if t["datumPrihlasenia"]), None)
+    targets = wanted_terms(terms)
+    summary = ", ".join(f"{describe(t)}={'FULL' if t['terminNaplneny'] else 'FREE'}" for t in targets)
+    log(f"Registered: {describe(held) if held else 'none'} | {summary or 'no target terms listed'}")
+    if held is not None and held["datumEn"] in WANTED_DATES:
+        return "done", describe(held)
+
+    now = datetime.now(BRATISLAVA)
+    target = next((t for t in free_wanted(terms, now) if blocked.get(t["id"], 0) <= time.monotonic()), None)
+    if target is None:
         return None
+    status, detail = reserve(session, target, held)
+    log(f"Result: {status}: {detail}")
+    if status == "reserved":
+        return "done", detail
+    if status != "dry":
+        blocked[target["id"]] = time.monotonic() + RETRY_FAILED_TERM_SECONDS
+        subject = "AIS2: CHECK your registration" if status == "uncertain" else "AIS2: swap failed"
+        notify(subject, f"{detail}\nThe watcher keeps running. Check your registration in AIS2.")
+    return None
 
-    wait = (WATCH_START - datetime.now(BRATISLAVA)).total_seconds()
-    if wait > 0:
-        log(f"Session open. Waiting for the first poll at {WATCH_START:%H:%M %Z}.")
-        time.sleep(wait)
 
-    polls = 0
-    last_attempt = None
-    while time.monotonic() < deadline:
-        poll_started = time.monotonic()
+def watch(session, deadline):
+    """Poll until success, WATCH_END or the end of this run (deadline)."""
+    blocked = {}
+    failures = auth_failures = 0
+    while time.monotonic() < deadline and datetime.now(BRATISLAVA) < WATCH_END:
+        started = time.monotonic()
+        delay = POLL_INTERVAL_SECONDS
         try:
-            terms = session.list_terms()
+            outcome = check(session, blocked)
+        except UnauthorizedError as error:
+            session.token = None  # next poll logs in from scratch
+            auth_failures += 1
+            log(f"Authorization failed ({auth_failures}): {error}")
+            if auth_failures >= MAX_QUICK_AUTH_FAILURES:
+                delay = AUTH_COOLDOWN_SECONDS
         except (PlaywrightError, RuntimeError) as error:
-            log(f"Poll failed: {error}")
+            failures += 1
+            log(f"Poll failed ({failures}): {error}")
+            if failures >= 3:
+                session.token = None
         else:
-            targets = wanted_terms(terms)
-            registered = next((t for t in targets if t["datumPrihlasenia"]), None)
-            if registered is not None:
-                return "reserved", describe(registered)
-
-            candidates = list(free_wanted(terms))
-            summary = ", ".join(
-                f"{describe(t)}={'FULL' if t['terminNaplneny'] else 'FREE' if t['mozeSaPrihlasit'] else 'CLOSED'}"
-                for t in targets
-            )
-            polls += 1
-            log(f"Poll #{polls}: {summary or 'no target terms listed'}")
-            if candidates:
-                target = next((t for t in candidates if t["id"] != last_attempt), candidates[0])
-                old = next((t for t in subject_terms(terms) if t["datumPrihlasenia"]), None)
-                result = reserve(session, target, old)
-                if result in ("reserved", "uncertain"):
-                    return result, describe(target)
-                if result == "retry":
-                    last_attempt = target["id"]
-
-        next_poll = min(poll_started + POLL_INTERVAL_SECONDS, deadline)
-        time.sleep(max(0, next_poll - time.monotonic()))
+            failures = auth_failures = 0
+            if outcome:
+                return outcome
+        time.sleep(max(0, min(started + delay, deadline) - time.monotonic()))
     return None
 
 
 def main():
     test_mode = "--test" in sys.argv
-    now = datetime.now(BRATISLAVA)
-    if not test_mode and now.date() != WATCH_START.date():
-        log(f"Watch is scheduled for {WATCH_START:%Y-%m-%d %H:%M %Z}.")
-        return 0
+    runtime = float(os.environ.get("MAX_RUNTIME_MIN", "0"))
+    deadline = time.monotonic() + runtime * 60 if runtime else float("inf")
 
-    result = None
-    detail = ""
-    if test_mode or now < WATCH_END:
-        deadline = None if test_mode else time.monotonic() + (WATCH_END - now).total_seconds()
-        try:
-            with sync_playwright() as p:
-                session = Session(p, deadline)
-                try:
-                    if test_mode:
-                        session.login()
-                        return run_test(session)
-                    outcome = watch(session, deadline)
-                    if outcome:
-                        result, detail = outcome
-                finally:
-                    session.close()
-        except WatchWindowEnded:
-            log("AIS2 authorization cooldown reached the end of the watch.")
-        except (PlaywrightError, RuntimeError) as error:
-            if test_mode:
-                raise
-            log(f"Watcher error: {error}")
-            if result is None:
-                detail = f" Watcher error: {error}"
+    outcome = None
+    if test_mode or datetime.now(BRATISLAVA) < WATCH_END:
+        with sync_playwright() as p:
+            session = Session(p)
+            try:
+                if test_mode:
+                    session.login()
+                    return run_test(session)
+                outcome = watch(session, deadline)
+            finally:
+                session.close()
 
-    if result is None:
-        remaining = (WATCH_END - datetime.now(BRATISLAVA)).total_seconds()
-        if remaining > 0:
-            time.sleep(remaining)
-    Path("done.flag").write_text(result or "expired")
-    if result == "reserved":
-        log(f"Confirmed registration for {detail}.")
-        if not DRY_RUN:
-            send_email("AIS2: exam term reserved", f"Confirmed Histológia a embryológia 2 registration for {detail}.")
-    elif result == "uncertain":
-        log(f"Could not confirm the registration after attempting {detail}.")
+    # done.flag is written only after the final e-mail, so a failed e-mail is retried by the next run.
+    if outcome:
         send_email(
-            "AIS2: registration needs verification",
-            f"Could not confirm the registration after attempting {detail}. Check your current registration in AIS2.",
+            "AIS2: exam term reserved",
+            f"You are registered for Histológia a embryológia 2 on {outcome[1]}. The watcher has stopped.",
         )
-    else:
-        log("No target registration was confirmed.")
-        if not DRY_RUN:
-            send_email(
-                "AIS2: no exam term reserved",
-                "The December 4 watch ended without a confirmed reservation for December 21 or 22 at 08:00."
-                + detail,
-            )
+        Path("done.flag").write_text("reserved")
+    elif datetime.now(BRATISLAVA) >= WATCH_END:
+        send_email(
+            "AIS2: watch ended without a term",
+            "Registration for December 15-18 and 21-22 is over and no target term was reserved. "
+            "Check your current registration in AIS2.",
+        )
+        Path("done.flag").write_text("expired")
     return 0
 
 

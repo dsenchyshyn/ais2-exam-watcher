@@ -1,21 +1,22 @@
 # ais2-exam-watcher
 
-Watches AIS2 exam terms for **Histológia a embryológia 2** at 08:00 on December
-21 and 22, 2026. It prefers December 21 if both terms are available.
-The watcher moves the existing registration to the selected term,
-verifies the new registration, e-mails the result and stops.
+Watches AIS2 exam terms for **Histológia a embryológia 2**. The goal is a
+registration on December 15–18, 21 or 22, 2026, at any time of day. The earliest
+free term wins. Once registered on any of those days, it e-mails and stops.
+
+Every 5 minutes it reads the current registration and the free seats. Before
+signing out of the held term it checks that the new one has a seat and that its
+registration is still open. If signing in fails, it restores the old term,
+e-mails and keeps watching (the failed term is skipped for 30 minutes).
 
 ## GitHub Actions
 
-On December 4, 2026, GitHub Actions starts at 20:15 Bratislava time, with
-fallback triggers at 20:30 and 20:45. The watcher logs in before the first
-poll and waits with its session open. It polls every 5 seconds from 21:00 to
-21:15 Bratislava time, then stops. It stops early if it confirms a reservation.
+One logged-in session is kept for each run of about 5 h 40 min, then the next run
+is started. A 15-minute cron is the fallback. After HTTP 401 it logs in again on
+the next check; after 3 failures in a row it waits an hour. The workflow disables
+itself on success, or on December 18 at 08:00 when registration closes.
 
-Set the repository Actions variable `DRY_RUN=0` to enable registration changes
-and e-mail notifications. If the watcher reaches 21:15 without a confirmed
-reservation, it sends a failure e-mail. The workflow disables itself after
-the result and queued fallback runs skip watching.
+Set the repository Actions variable `DRY_RUN=0` to enable registration changes.
 
 ## Local run
 
